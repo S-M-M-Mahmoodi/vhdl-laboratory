@@ -1,12 +1,12 @@
-# VHDL Laboratory (v2.1.0) — Offline VHDL Simulator & EDA Environment
+# VHDL Laboratory (v2.1.1) — Offline VHDL Simulator & EDA Environment
 > **Author & Software Architect:** S.M.M.Mahmoodi  
 > **Copyright:** &copy; 2026 S.M.M.Mahmoodi  
 > **License:** MIT License  
-> **Version:** `2.1.0`
+> **Version:** `2.1.1`
 
-[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.0)
+[![Version](https://img.shields.io/badge/version-2.1.1-blue.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.1)
 [![IEEE VHDL](https://img.shields.io/badge/IEEE%20VHDL-2008%20|%2093%20|%202002%20|%202019%20|%2087-success.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory)
-[![Test Suite](https://img.shields.io/badge/tests-35%2F35%20passed%20(100%25)-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory)
+[![Test Suite](https://img.shields.io/badge/tests-36%2F36%20passed%20(100%25)-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A desktop-grade, offline web-based Electronic Design Automation (EDA) suite and behavioral simulator for digital logic design, computer architecture, and hardware description language (HDL) education. Fully compliant with all major IEEE VHDL standards (**VHDL-2008**, **VHDL-93**, **VHDL-2002**, **VHDL-2019**, and **VHDL-1987**), replicating the core design workflows of industry-standard tools like Xilinx Vivado, Xilinx ISE Project Navigator, and ModelSim.
@@ -15,7 +15,20 @@ Powered by the open-source **GHDL** compiler (bundled in offline release package
 
 ---
 
-## 🚀 What's New in Version 2.1.0
+## 🚀 What's New in Version 2.1.1
+
+1. **Arbitrary-Depth Project Navigator Hierarchy**:
+   - True recursive component hierarchy rendering (`renderSubInstances`) supports 3+ level structural designs cleanly with expand/collapse chevrons at every level.
+   - Recursive module reference discovery (`collectReferencedFiles`) ensures collapsing the top-level module never falsely moves child modules into **Unreferenced Design Modules**.
+2. **Cleaner Simulation Waveforms & `Internal` Signals Toggle**:
+   - Automatically filters out deep nested sub-module VCD signals (depth ≥ 4) and empty traces.
+   - Hides internal DUT/UUT instance signals (`dut.*`, `uut.*`) by default so only top-level testbench signals appear initially, with a 1-click **`Internal: OFF / ON`** toggle button in the Waveform Viewer toolbar.
+3. **Waveform Viewer Vertical Scroll Fix**:
+   - Fixed SVG `clip-path` + `transform` coordinate clipping so scrolled-down waveform lanes always render cleanly.
+
+---
+
+## 🛠️ Version 2.1.0
 
 1. **Full Project Import (`.zip` / `.rar` / `.json`)**:
    - Import complete exported project packages directly from the Welcome Screen or **File → Import Project...** dialog, automatically restoring all `.vhd` sources, testbenches, and **Board Lab** breadboard circuits (`board_bench`).
@@ -81,7 +94,7 @@ vhdl-laboratory/
   app.py                    <-- Flask EDA backend (GHDL controller, multi-file compilation, VCD parser)
   board_lab.py              <-- Virtual FPGA board simulation engine, net mapper & batch timeline parser
   index.html                <-- Responsive IDE interface with Project Navigator, Waveforms & Board Lab
-  test_suite.py             <-- End-to-end automated test suite (35 verified test cases)
+  test_suite.py             <-- End-to-end automated test suite (36 verified test cases)
   assets\
     css\app.css             <-- Dark theme stylesheets (VS Code Dark+, Vivado Dark, Monokai Pro)
     css\board_lab.css       <-- High-performance hardware breadboard & component stylesheets

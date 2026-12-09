@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-test_suite.py -- End-to-end verification for VHDL Laboratory (35 Test Cases)
+test_suite.py -- End-to-end verification for VHDL Laboratory (36 Test Cases)
 =========================================================================
 Copyright (c) 2026 S.M.M.Mahmoodi
 Author & Lead Maintainer: S.M.M.Mahmoodi
@@ -51,6 +51,7 @@ The suite drives the real Flask application through its full HTTP stack
   T33 Online Updater v2.1.0: Source-Code Priority, Mirror Fallback & Silent Startup Check
   T34 Full Project Import (.zip / .json with Board Lab) & Fixed Export ZIP / run_simulation.bat
   T35 Add Existing VHDL File & Import Project UI Integration
+  T36 Project Navigator Deep Hierarchy & Waveform Internal Signal Filtering / Scroll Clip Fix
 
 Exit code 0 = all tests passed, 1 = failure, 2 = environment problem
 (ghdl / flask / vcdvcd missing).
@@ -1573,15 +1574,15 @@ def t30(client):
 
     # 1. Online check update endpoint
     mock_gh_response = {
-        "tag_name": "v2.1.0",
-        "name": "VHDL Laboratory 2.1.0",
+        "tag_name": "v2.1.1",
+        "name": "VHDL Laboratory 2.1.1",
         "body": "Added online updates and Proteus-style board lab with vector support.",
-        "published_at": "2026-12-09T12:00:00Z",
-        "html_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.0",
+        "published_at": "2026-12-09T14:00:00Z",
+        "html_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.1",
         "assets": [
             {
-                "name": "vhdl_lab_patch_2.1.0.zip",
-                "browser_download_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/patch.zip"
+                "name": "vhdl_lab_patch_2.1.1.zip",
+                "browser_download_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.1/patch.zip"
             }
         ]
     }
@@ -1597,20 +1598,20 @@ def t30(client):
         def __exit__(self, *args):
             pass
 
-    # Test check_update with update available (simulate checking for v2.1.0 from an older v2.0.0 installation)
+    # Test check_update with update available (simulate checking for v2.1.1 from an older v2.1.0 installation)
     import app as app_module
-    with mock.patch.object(app_module, "APP_VERSION", "2.0.0"):
+    with mock.patch.object(app_module, "APP_VERSION", "2.1.0"):
         with mock.patch("urllib.request.urlopen", return_value=MockResp(json.dumps(mock_gh_response).encode("utf-8"))):
             r = client.get("/api/system/check_update")
             assert r.status_code == 200, f"Expected 200, got {r.status_code}"
             d = r.get_json()
             assert d["ok"] is True
             assert d["has_update"] is True
-            assert d["latest_version"] == "2.1.0"
-            assert d["download_url"] == "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/patch.zip"
+            assert d["latest_version"] == "2.1.1"
+            assert d["download_url"] == "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.1/patch.zip"
 
-    # Test check_update when already up to date (current APP_VERSION is 2.1.0)
-    mock_gh_current = dict(mock_gh_response, tag_name="v2.1.0")
+    # Test check_update when already up to date (current APP_VERSION is 2.1.1)
+    mock_gh_current = dict(mock_gh_response, tag_name="v2.1.1")
     with mock.patch("urllib.request.urlopen", return_value=MockResp(json.dumps(mock_gh_current).encode("utf-8"))):
         r = client.get("/api/system/check_update")
         assert r.status_code == 200
@@ -1637,7 +1638,7 @@ def t30(client):
     assert "Security error" in r_other_repo.get_json()["message"]
 
     # Valid GitHub release download URL
-    valid_dl_url = "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/patch.zip"
+    valid_dl_url = "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.1/patch.zip"
     patch_bio = io.BytesIO()
     with zipfile.ZipFile(patch_bio, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("test_update_file.txt", "auto-updated successfully")
@@ -2067,6 +2068,84 @@ def t35(client):
         "/api/projects/import",
     ):
         assert sym in app_js, f"Expected JS symbol '{sym}' in app.js"
+
+
+@check("T36 Project Navigator Deep Hierarchy & Waveform Internal Signal Filtering / Scroll Clip Fix")
+def t36(client):
+    # 1. Self-contained 3-level structural design: top_hier -> mid_hier -> leaf_inv
+    leaf_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity leaf_inv is port(x : in std_logic; y : out std_logic); end leaf_inv;\n"
+        "architecture rtl of leaf_inv is begin y <= not x; end rtl;\n"
+    )
+    mid_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity mid_hier is port(a : in std_logic; b : out std_logic); end mid_hier;\n"
+        "architecture struct of mid_hier is\n"
+        "  component leaf_inv is port(x : in std_logic; y : out std_logic); end component;\n"
+        "  signal mid_wire : std_logic;\n"
+        "begin u_leaf: leaf_inv port map(x => a, y => mid_wire); b <= mid_wire; end struct;\n"
+    )
+    top_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity top_hier is port(inp : in std_logic; outp : out std_logic); end top_hier;\n"
+        "architecture struct of top_hier is\n"
+        "  component mid_hier is port(a : in std_logic; b : out std_logic); end component;\n"
+        "  signal dut_internal : std_logic;\n"
+        "begin u_mid: mid_hier port map(a => inp, b => dut_internal); outp <= dut_internal; end struct;\n"
+    )
+    tb_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity tb_top_hier is end tb_top_hier;\n"
+        "architecture sim of tb_top_hier is\n"
+        "  signal inp : std_logic := '0';\n"
+        "  signal outp : std_logic;\n"
+        "begin\n"
+        "  uut: entity work.top_hier port map(inp => inp, outp => outp);\n"
+        "  process begin inp <= '0'; wait for 10 ns; inp <= '1'; wait for 10 ns; wait; end process;\n"
+        "end sim;\n"
+    )
+
+    r = client.post("/simulate", json={
+        "files": [
+            {"filename": "leaf_inv.vhd", "entity": "leaf_inv", "type": "design", "code": leaf_code},
+            {"filename": "mid_hier.vhd", "entity": "mid_hier", "type": "design", "code": mid_code},
+            {"filename": "top_hier.vhd", "entity": "top_hier", "type": "design", "code": top_code},
+            {"filename": "tb_top_hier.vhd", "entity": "tb_top_hier", "type": "simulation", "code": tb_code},
+        ],
+        "active_tb": "tb_top_hier.vhd",
+        "top_entity": "top_hier",
+        "stop_time": "30 ns",
+        "standard": "08",
+    })
+    assert r.status_code == 200, f"Simulate failed: {r.get_data(as_text=True)}"
+    d = r.get_json()
+    assert d["ok"] is True
+
+    sigs = d["signals"]
+    # Top-level testbench signals and direct DUT signal must be present
+    assert "inp" in sigs and "outp" in sigs, f"Missing top-level signals in {sigs}"
+    assert "uut.dut_internal" in sigs, f"Direct DUT signal missing in {sigs}"
+    # Deep sub-module signals (depth >= 4 in VCD hierarchy) must be filtered out
+    assert not any("u_mid" in s or "u_leaf" in s for s in sigs), (
+        f"Deep sub-module VCD signals should be excluded, got: {sigs}"
+    )
+    # Every returned raw signal must have non-empty transitions
+    for raw_sig in d["raw"]:
+        assert raw_sig["tv"], f"Signal {raw_sig['name']} has empty transitions"
+
+    # 2. Verify UI & JS fixes
+    html = client.get("/").get_data(as_text=True)
+    assert "wvToggleInternal" in html, "Waveform Viewer must include Internal signals toggle button"
+
+    wv_js = client.get("/assets/js/waveviewer.js").get_data(as_text=True)
+    assert "showInternal: false" in wv_js, "Internal signals must be hidden by default"
+    assert "isInternalSignal" in wv_js, "Waveform Viewer must identify internal instance signals"
+    assert "lanesClipG" in wv_js, "Waveform Viewer must isolate clip-path from scroll transform group"
+
+    app_js = client.get("/assets/js/app.js").get_data(as_text=True)
+    assert "collectReferencedFiles" in app_js, "Project Navigator must recursively collect referenced files"
+    assert "renderSubInstances" in app_js, "Project Navigator must render arbitrary-depth recursive hierarchy"
 
 
 # ---------------------------------------------------------------------------

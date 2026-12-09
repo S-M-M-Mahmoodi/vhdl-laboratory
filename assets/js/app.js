@@ -722,9 +722,93 @@ function renderProjectNavigator() {
 
       state.navExpanded = state.navExpanded || new Set();
       const hierarchicalSet = new Set();
-      if (topFile) hierarchicalSet.add(topFile.filename.toLowerCase());
 
-      function renderHierarchyTree(parentFile, container, visited) {
+      // Recursively collect all referenced design files regardless of collapse state
+      function collectReferencedFiles(fileObj, seen) {
+        if (!fileObj || !fileObj.filename) return;
+        const lowFn = fileObj.filename.toLowerCase();
+        hierarchicalSet.add(lowFn);
+        if (seen.has(lowFn)) return;
+        const nextSeen = new Set(seen);
+        nextSeen.add(lowFn);
+
+        const code = fileDocs.get(fileObj.filename)?.getValue() || fileObj.code || "";
+        const instances = parseModuleInstances(code, designFiles);
+        instances.forEach(inst => {
+          if (inst.file && designFiles.some(df => df.filename.toLowerCase() === inst.file.filename.toLowerCase())) {
+            collectReferencedFiles(inst.file, nextSeen);
+          }
+        });
+      }
+
+      if (topFile) {
+        collectReferencedFiles(topFile, new Set());
+      }
+
+      function renderSubInstances(parentFile, container, visited, pathPrefix) {
+        if (!parentFile) return;
+        const code = fileDocs.get(parentFile.filename)?.getValue() || parentFile.code || "";
+        const instances = parseModuleInstances(code, designFiles);
+
+        instances.forEach((inst, idx) => {
+          const isLast = (idx === instances.length - 1);
+          const instFile = inst.file;
+          const instFn = instFile?.filename || "";
+          const instLow = instFn.toLowerCase();
+          const canRecurse = Boolean(instFile && instFile.code !== undefined && !visited.has(instLow));
+          const subCode = canRecurse ? (fileDocs.get(instFile.filename)?.getValue() || instFile.code || "") : "";
+          const subInstances = canRecurse ? parseModuleInstances(subCode, designFiles) : [];
+          const hasSubChildren = subInstances.length > 0;
+
+          const subExpKey = `exp_${pathPrefix}/${inst.instName}_${instFn || inst.entityName}`;
+          if (hasSubChildren && !state.navExpanded.has(`_init_${subExpKey}`)) {
+            state.navExpanded.add(`_init_${subExpKey}`);
+            state.navExpanded.add(subExpKey); // default expanded
+          }
+          const isSubExp = hasSubChildren && state.navExpanded.has(subExpKey);
+
+          const subRow = document.createElement("div");
+          subRow.className = `tree-sub-item ${instFn === state.activeFile ? "active" : ""}`;
+          subRow.innerHTML = `
+            <span class="tree-branch-line">${isLast ? "└──" : "├──"}</span>
+            ${hasSubChildren
+              ? `<span class="tree-chevron ${isSubExp ? "expanded" : ""}">▶</span>`
+              : `<span style="width:14px;flex:0 0 14px"></span>`}
+            <svg class="tree-item-icon" viewBox="0 0 16 16" width="11" height="11"><path d="M2 3h5v5H2zM9 3h5v5H9zM2 10h5v5H2zM9 10h5v5H9z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+            <span class="tree-sub-inst" title="Instance: ${esc(inst.instName)}">${esc(inst.instName)}:</span>
+            <span class="tree-sub-entity" title="Entity: ${esc(inst.entityName)}">${esc(inst.entityName)}</span>
+            <span class="tree-file-dim">(${esc(instFn || `${inst.entityName}.vhd`)})</span>
+          `;
+
+          const subChev = subRow.querySelector(".tree-chevron");
+          if (subChev) {
+            subChev.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (state.navExpanded.has(subExpKey)) state.navExpanded.delete(subExpKey);
+              else state.navExpanded.add(subExpKey);
+              renderProjectNavigator();
+            });
+          }
+          subRow.addEventListener("click", () => {
+            if (instFile && instFile.code !== undefined) switchToFile(instFile.filename);
+          });
+          subRow.addEventListener("contextmenu", (e) => {
+            if (instFile && instFile.code !== undefined) showContextMenu(e, instFile);
+          });
+          container.appendChild(subRow);
+
+          if (hasSubChildren && isSubExp) {
+            const nextVisited = new Set(visited);
+            nextVisited.add(instLow);
+            const nestedCont = document.createElement("div");
+            nestedCont.className = "tree-children-container";
+            renderSubInstances(instFile, nestedCont, nextVisited, `${pathPrefix}/${inst.instName}`);
+            container.appendChild(nestedCont);
+          }
+        });
+      }
+
+      function renderHierarchyTree(parentFile, container) {
         if (!parentFile) return;
         const code = fileDocs.get(parentFile.filename)?.getValue() || parentFile.code || "";
         const instances = parseModuleInstances(code, designFiles);
@@ -735,8 +819,6 @@ function renderProjectNavigator() {
           state.navExpanded.add(expandKey); // default expanded
         }
         const isExpanded = state.navExpanded.has(expandKey);
-
-        const isTop = parentFile === topFile;
         const isActive = parentFile.filename === state.activeFile;
 
         const row = document.createElement("div");
@@ -745,7 +827,7 @@ function renderProjectNavigator() {
           ${hasChildren ? `<span class="tree-chevron ${isExpanded ? "expanded" : ""}">▶</span>` : `<span style="width:14px;flex:0 0 14px"></span>`}
           <svg class="tree-item-icon" viewBox="0 0 16 16" width="12" height="12"><path d="M4 2 1.5 8 4 14M12 2l2.5 6L12 14" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="tree-item-name" title="${esc(parentFile.filename)} (${esc(parentFile.entity)})">${esc(parentFile.filename)}</span>
-          ${isTop ? '<span class="tree-badge-top" title="Top-Level Synthesis Entity">TOP</span>' : ""}
+          <span class="tree-badge-top" title="Top-Level Synthesis Entity">TOP</span>
         `;
 
         const chevron = row.querySelector(".tree-chevron");
@@ -764,72 +846,15 @@ function renderProjectNavigator() {
         if (hasChildren && isExpanded) {
           const childrenCont = document.createElement("div");
           childrenCont.className = "tree-children-container";
-          instances.forEach((inst, idx) => {
-            const isLast = (idx === instances.length - 1);
-            const instFile = inst.file;
-            if (instFile) hierarchicalSet.add(instFile.filename.toLowerCase());
-
-            const subRow = document.createElement("div");
-            subRow.className = `tree-sub-item ${instFile?.filename === state.activeFile ? "active" : ""}`;
-            subRow.innerHTML = `
-              <span class="tree-branch-line">${isLast ? "└──" : "├──"}</span>
-              <svg class="tree-item-icon" viewBox="0 0 16 16" width="11" height="11"><path d="M2 3h5v5H2zM9 3h5v5H9zM2 10h5v5H2zM9 10h5v5H9z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
-              <span class="tree-sub-inst" title="Instance: ${esc(inst.instName)}">${esc(inst.instName)}:</span>
-              <span class="tree-sub-entity" title="Entity: ${esc(inst.entityName)}">${esc(inst.entityName)}</span>
-              <span class="tree-file-dim">(${esc(instFile?.filename || `${inst.entityName}.vhd`)})</span>
-            `;
-            subRow.addEventListener("click", () => {
-              if (instFile) switchToFile(instFile.filename);
-            });
-            subRow.addEventListener("contextmenu", (e) => {
-              if (instFile) showContextMenu(e, instFile);
-            });
-            childrenCont.appendChild(subRow);
-
-            // Recursive sub-hierarchy if the child itself instantiates blocks
-            if (instFile && !visited.has(instFile.filename.toLowerCase())) {
-              const nextVisited = new Set(visited);
-              nextVisited.add(instFile.filename.toLowerCase());
-              const subCode = fileDocs.get(instFile.filename)?.getValue() || instFile.code || "";
-              const grandChildren = parseModuleInstances(subCode, designFiles);
-              if (grandChildren.length > 0) {
-                const subExpKey = `exp_${inst.instName}_${instFile.filename}`;
-                if (!state.navExpanded.has(`_init_${subExpKey}`)) {
-                  state.navExpanded.add(`_init_${subExpKey}`);
-                  state.navExpanded.add(subExpKey);
-                }
-                const isSubExp = state.navExpanded.has(subExpKey);
-                const subChildrenCont = document.createElement("div");
-                subChildrenCont.className = "tree-children-container";
-                if (isSubExp) {
-                  grandChildren.forEach((gc, gcIdx) => {
-                    const gcLast = (gcIdx === grandChildren.length - 1);
-                    if (gc.file) hierarchicalSet.add(gc.file.filename.toLowerCase());
-                    const gcRow = document.createElement("div");
-                    gcRow.className = `tree-sub-item ${gc.file?.filename === state.activeFile ? "active" : ""}`;
-                    gcRow.innerHTML = `
-                      <span class="tree-branch-line">${gcLast ? "└──" : "├──"}</span>
-                      <svg class="tree-item-icon" viewBox="0 0 16 16" width="10" height="10"><path d="M2 3h5v5H2zM9 3h5v5H9zM2 10h5v5H2zM9 10h5v5H9z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
-                      <span class="tree-sub-inst">${esc(gc.instName)}:</span>
-                      <span class="tree-sub-entity">${esc(gc.entityName)}</span>
-                    `;
-                    gcRow.addEventListener("click", () => { if (gc.file) switchToFile(gc.file.filename); });
-                    gcRow.addEventListener("contextmenu", (e) => { if (gc.file) showContextMenu(e, gc.file); });
-                    subChildrenCont.appendChild(gcRow);
-                  });
-                  childrenCont.appendChild(subChildrenCont);
-                }
-              }
-            }
-          });
+          const visited = new Set([parentFile.filename.toLowerCase()]);
+          renderSubInstances(parentFile, childrenCont, visited, parentFile.filename);
           container.appendChild(childrenCont);
         }
       }
 
       // 1. Render Top Hierarchy Tree
       if (topFile) {
-        const visited = new Set([topFile.filename.toLowerCase()]);
-        renderHierarchyTree(topFile, designItemsContainer, visited);
+        renderHierarchyTree(topFile, designItemsContainer);
       }
 
       // 2. Render any unreferenced / standalone design files

@@ -61,12 +61,17 @@
     savedBounds: null,      // previous bounds before maximize {left, top, width, height}
     signalPrefs: {},        // user preferences per signal name: { color, radix, hidden }
     signalOrder: [],        // user ordering of signals: [name1, name2, ...]
+    showInternal: false,    // hide dut.*/uut.* internal instance signals by default
   };
+
+  function isInternalSignal(name) {
+    return String(name || "").includes(".");
+  }
 
   const el = {};
   ["waveModal", "wvWindow", "wvTitlebar", "wvClose", "wvSub", "wvZoomIn",
    "wvZoomOut", "wvFit", "wvFormat", "wvAutoColors", "wvResetColors",
-   "wvClearCursors", "wvUnhideAll", "wvPrevEdge", "wvNextEdge",
+   "wvClearCursors", "wvToggleInternal", "wvUnhideAll", "wvPrevEdge", "wvNextEdge",
    "wvSavePng", "wvSaveSvg", "wvFilter", "wvNames", "wvNamesInner", "wvWaves", "wvSvg",
    "wvCrossA", "wvCrossB", "wvDeltaRegion", "wvStatusL", "wvGrip",
    "wvMax", "wvMaxIcon", "wvSnap", "wvStats", "wvStatsPanel", "wvStatsTbody",
@@ -214,12 +219,18 @@
 
   function applyFilter() {
     const f = el.wvFilter.value.trim().toLowerCase();
+    const internalCount = V.signals.filter(s => isInternalSignal(s.name)).length;
     V.visible = V.signals
       .map((s, i) => ({ s, i }))
-      .filter(({ s }) => !s.hidden && (!f || s.name.toLowerCase().includes(f)))
+      .filter(({ s }) => !s.hidden && (V.showInternal || !isInternalSignal(s.name)) && (!f || s.name.toLowerCase().includes(f)))
       .map(({ i }) => i);
-    const anyHidden = V.signals.some(s => s.hidden);
+    const anyHidden = V.signals.some(s => (V.showInternal || !isInternalSignal(s.name)) && s.hidden);
     if (el.wvUnhideAll) el.wvUnhideAll.classList.toggle("hidden", !anyHidden);
+    if (el.wvToggleInternal) {
+      el.wvToggleInternal.classList.toggle("hidden", internalCount === 0);
+      el.wvToggleInternal.classList.toggle("active", V.showInternal);
+      el.wvToggleInternal.textContent = `Internal: ${V.showInternal ? "ON" : "OFF"} (${internalCount})`;
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -522,12 +533,12 @@
       }));
     }
 
-    // scrollable lanes group
-    const lanesG = svgEl("g", {
-      transform: `translate(0, ${-V.namesScroll})`,
-      "clip-path": "url(#wvLanesClip)"
-    });
-    svg.appendChild(lanesG);
+    // scrollable lanes group: keep clip-path on un-transformed outer wrapper
+    // so SVG clipping stays fixed in viewport coordinates while scrolling
+    const lanesClipG = svgEl("g", { "clip-path": "url(#wvLanesClip)" });
+    const lanesG = svgEl("g", { transform: `translate(0, ${-V.namesScroll})` });
+    lanesClipG.appendChild(lanesG);
+    svg.appendChild(lanesClipG);
 
     // zebra striping across visible lanes
     V.visible.forEach((idx, k) => {
@@ -1243,6 +1254,16 @@
         V.cursorA = null;
         V.cursorB = null;
         render();
+      });
+    }
+
+    if (el.wvToggleInternal) {
+      el.wvToggleInternal.addEventListener("click", () => {
+        V.showInternal = !V.showInternal;
+        V.namesScroll = 0;
+        applyFilter();
+        render();
+        if (V.showStats) updateStatsPanel();
       });
     }
 

@@ -74,7 +74,7 @@ PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 BACKUP_UPDATES_DIR = BASE_DIR / "_backup_updates"
 SIM_LOCK = threading.Lock()
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 SERVER_BOOT_ID = str(uuid.uuid4())[:8]
 SERVER_BOOT_TIME = datetime.now(timezone.utc).isoformat()
 GLOBAL_SERVER = None
@@ -484,25 +484,32 @@ def parse_vcd_to_wavedrom(vcd_path: Path, entity: str, std: str = VHDL_STD,
     vcd = VCDVCD(str(vcd_path))
     end_fs = int(getattr(vcd, "endtime", 0) or 0)
 
-    # --- select signals: VCD declaration order, de-duplicated by leaf name ---
+    # --- select signals: top-level testbench first, then direct DUT signals ---
+    # Deep nested sub-module internals (len(segs) >= 4) and empty traces are excluded
+    # so large structural designs remain clean and uncluttered.
+    top_sigs = [n for n in vcd.signals if len(n.split(".")) <= 2]
+    direct_dut_sigs = [n for n in vcd.signals if len(n.split(".")) == 3]
+
     selected = []            # (display_name, width, {time_fs: value})
     seen_leaves = set()
     event_times: set[int] = set()
-    for name in vcd.signals:
+    for name in top_sigs + direct_dut_sigs:
         sig = vcd.data[vcd.references_to_ids[name]]
         segs = name.split(".")
         leaf = segs[-1]
         if leaf in seen_leaves:        # skip DUT copies of top-level signals
+            continue
+        events: dict[int, str] = {}
+        for t, v in sig.tv:
+            t_fs = int(round(int(t) * mult))
+            events[t_fs] = str(v).strip()
+        if not events:                 # omit signals that never carry any waveform values
             continue
         seen_leaves.add(leaf)
         try:
             width = int(str(getattr(sig, "size", None) or 1))
         except ValueError:
             width = 1
-        events: dict[int, str] = {}
-        for t, v in sig.tv:
-            t_fs = int(round(int(t) * mult))
-            events[t_fs] = str(v).strip()
         selected.append((".".join(segs[1:]) if len(segs) > 1 else name, width, events))
         event_times.update(events.keys())
 
