@@ -1,12 +1,12 @@
-# VHDL Laboratory (v2.0.0) — Offline VHDL Simulator & EDA Environment
+# VHDL Laboratory (v2.1.0) — Offline VHDL Simulator & EDA Environment
 > **Author & Software Architect:** S.M.M.Mahmoodi  
 > **Copyright:** &copy; 2026 S.M.M.Mahmoodi  
 > **License:** MIT License  
-> **Version:** `2.0.0` (Major Milestone Release)
+> **Version:** `2.1.0`
 
-[![Version](https://img.shields.io/badge/version-2.0.0-blue.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.0.0)
+[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.0)
 [![IEEE VHDL](https://img.shields.io/badge/IEEE%20VHDL-2008%20|%2093%20|%202002%20|%202019%20|%2087-success.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory)
-[![Test Suite](https://img.shields.io/badge/tests-32%2F32%20passed%20(100%25)-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory)
+[![Test Suite](https://img.shields.io/badge/tests-35%2F35%20passed%20(100%25)-brightgreen.svg)](https://github.com/S-M-M-Mahmoodi/vhdl-laboratory)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A desktop-grade, offline web-based Electronic Design Automation (EDA) suite and behavioral simulator for digital logic design, computer architecture, and hardware description language (HDL) education. Fully compliant with all major IEEE VHDL standards (**VHDL-2008**, **VHDL-93**, **VHDL-2002**, **VHDL-2019**, and **VHDL-1987**), replicating the core design workflows of industry-standard tools like Xilinx Vivado, Xilinx ISE Project Navigator, and ModelSim.
@@ -15,7 +15,23 @@ Powered by the open-source **GHDL** compiler (bundled in offline release package
 
 ---
 
-## 🚀 What's New in Version 2.0.0 (Major Release)
+## 🚀 What's New in Version 2.1.0
+
+1. **Full Project Import (`.zip` / `.rar` / `.json`)**:
+   - Import complete exported project packages directly from the Welcome Screen or **File → Import Project...** dialog, automatically restoring all `.vhd` sources, testbenches, and **Board Lab** breadboard circuits (`board_bench`).
+2. **Add Existing VHDL File(s) in `Add Source File`**:
+   - Alongside creating new Design Modules and Simulation Testbenches, the **Add Source File (`+` / `Alt+N`)** modal now provides an **Existing VHDL File** tab with drag-and-drop, automatic entity/port parsing, role selection, and live code preview.
+3. **Silent Background Update Check on Launch**:
+   - Non-blocking background check (`silentBackgroundUpdateCheck`) quietly notifies online users via an unobtrusive banner when a new release is available, with zero delay or errors when offline.
+4. **Lightweight Source-Code Online Updates (~400 KB)**:
+   - Online auto-updater prioritizes lightweight patch/source-code archives (~400 KB) instead of re-downloading the full 24 MB offline Windows distribution.
+5. **Automatic Mirror Fallback & Export Fixes**:
+   - Seamless fallback to `gh-proxy.org` / `ghproxy.net` mirrors if direct GitHub downloads fail due to DNS/network restrictions.
+   - Standardized `export_zip` metadata to `project.json` (and improved folder discovery for `<name>.json` folders) and fixed `run_simulation.bat` to analyze sub-components first, elaborate the true testbench VHDL entity, and locate bundled portable GHDL automatically.
+
+---
+
+## 🛠️ Version 2.0.0 (Major Release)
 
 Version 2.0.0 represents a transformative architectural milestone, expanding VHDL Laboratory from code editing and waveform simulation into a **complete virtual electronic design and hardware testing environment**:
 
@@ -65,7 +81,7 @@ vhdl-laboratory/
   app.py                    <-- Flask EDA backend (GHDL controller, multi-file compilation, VCD parser)
   board_lab.py              <-- Virtual FPGA board simulation engine, net mapper & batch timeline parser
   index.html                <-- Responsive IDE interface with Project Navigator, Waveforms & Board Lab
-  test_suite.py             <-- End-to-end automated test suite (32 verified test cases)
+  test_suite.py             <-- End-to-end automated test suite (35 verified test cases)
   assets\
     css\app.css             <-- Dark theme stylesheets (VS Code Dark+, Vivado Dark, Monokai Pro)
     css\board_lab.css       <-- High-performance hardware breadboard & component stylesheets

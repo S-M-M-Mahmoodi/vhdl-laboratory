@@ -1069,6 +1069,91 @@ function gateWorkflow() {
  * Add Source Modal (Design Module vs Simulation Testbench)
  * ------------------------------------------------------------------ */
 const addSourcePortRows = [];
+let pendingExistingFiles = [];
+
+function parseImportedVhdlFile(rawName, content) {
+  const safeBase = String(rawName || "module.vhd")
+    .trim()
+    .replace(/\.(vhd|vhdl)$/i, "")
+    .replace(/[^a-zA-Z0-9_]/g, "_")
+    .replace(/^_+/, "") || "module";
+  const extMatch = /\.(vhd|vhdl)$/i.exec(String(rawName || ""));
+  const ext = extMatch ? extMatch[0].toLowerCase() : ".vhd";
+  const filename = `${/^[a-zA-Z]/.test(safeBase) ? safeBase : "m_" + safeBase}${ext}`.toLowerCase();
+
+  const entMatch = /\bentity\s+([A-Za-z][A-Za-z0-9_]*)\s+is\b/i.exec(content);
+  const entity = entMatch ? entMatch[1] : filename.replace(/\.(vhd|vhdl)$/i, "");
+  const isTb = filename.startsWith("tb_") || /^tb_/i.test(entity) || /testbench/i.test(filename);
+  const ports = isTb ? [] : parseEntityPorts(content);
+
+  return {
+    filename,
+    entity,
+    type: isTb ? "simulation" : "design",
+    architecture: isTb ? "sim" : "Behavioral",
+    code: content,
+    ports,
+  };
+}
+
+function renderExistingFileList() {
+  const listEl = $("addExistingFileList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  pendingExistingFiles.forEach((pf, idx) => {
+    const row = document.createElement("div");
+    row.className = "existing-file-item";
+    row.innerHTML = `
+      <div class="existing-file-meta">
+        <span class="existing-file-name">${esc(pf.filename)}</span>
+        <span class="existing-file-entity">entity: ${esc(pf.entity)}</span>
+      </div>
+      <div class="existing-file-controls">
+        <select class="existing-file-type" title="Source file role">
+          <option value="design" ${pf.type === "design" ? "selected" : ""}>Design</option>
+          <option value="simulation" ${pf.type === "simulation" ? "selected" : ""}>Testbench</option>
+        </select>
+        <button type="button" class="icon-btn" title="Remove file">&times;</button>
+      </div>
+    `;
+    row.querySelector("select").addEventListener("change", (e) => {
+      pf.type = e.target.value;
+      pf.architecture = pf.type === "simulation" ? "sim" : "Behavioral";
+      if (pf.type === "design" && (!pf.ports || !pf.ports.length)) {
+        pf.ports = parseEntityPorts(pf.code);
+      }
+      refreshAddSourcePreview();
+    });
+    row.querySelector("button").addEventListener("click", () => {
+      pendingExistingFiles.splice(idx, 1);
+      refreshAddSourcePreview();
+    });
+    listEl.appendChild(row);
+  });
+}
+
+function addExistingFilesFromFileList(files) {
+  if (!files || !files.length) return;
+  Array.from(files).forEach(file => {
+    const ext = file.name.split(".").pop().toLowerCase();
+    if (ext !== "vhd" && ext !== "vhdl") {
+      toast(`Skipped "${file.name}": only .vhd or .vhdl files are supported`, true);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const parsed = parseImportedVhdlFile(file.name, String(e.target.result || ""));
+      const existingIdx = pendingExistingFiles.findIndex(x => x.filename.toLowerCase() === parsed.filename.toLowerCase());
+      if (existingIdx >= 0) {
+        pendingExistingFiles[existingIdx] = parsed;
+      } else {
+        pendingExistingFiles.push(parsed);
+      }
+      refreshAddSourcePreview();
+    };
+    reader.readAsText(file);
+  });
+}
 
 function makeAddSourcePortRow(initial) {
   const row = document.createElement("div");
@@ -1147,11 +1232,15 @@ function addPortRowToAddSource(initial) {
 }
 
 function refreshAddSourcePreview() {
-  const isDesign = $("radioTypeDesign").checked;
-  $("addDesignForm").classList.toggle("hidden", !isDesign);
-  $("addSimForm").classList.toggle("hidden", isDesign);
+  const mode = $("radioTypeExisting")?.checked
+    ? "existing"
+    : ($("radioTypeSim")?.checked ? "simulation" : "design");
 
-  if (isDesign) {
+  $("addDesignForm").classList.toggle("hidden", mode !== "design");
+  $("addSimForm").classList.toggle("hidden", mode !== "simulation");
+  $("addExistingForm")?.classList.toggle("hidden", mode !== "existing");
+
+  if (mode === "design") {
     const entity = $("addDesignEntity").value.trim();
     const architecture = $("addDesignArch").value.trim() || "Behavioral";
     const ports = [];
@@ -1174,7 +1263,7 @@ function refreshAddSourcePreview() {
     });
     $("addSourceError").textContent = err;
     $("addSourceSubmit").disabled = !!err || !entity;
-  } else {
+  } else if (mode === "simulation") {
     const dutSelect = $("addSimDutSelect");
     const selectedDut = dutSelect.value;
     const dutObj = state.project?.files?.find(f => f.entity === selectedDut || f.filename === selectedDut);
@@ -1197,6 +1286,23 @@ function refreshAddSourcePreview() {
     );
     $("addSourceError").textContent = err;
     $("addSourceSubmit").disabled = !!err || !selectedDut;
+  } else {
+    renderExistingFileList();
+    let err = "";
+    if (!pendingExistingFiles.length) {
+      $("addSourcePreview").textContent = "-- Select one or more .vhd / .vhdl files above to preview source code...";
+    } else {
+      const first = pendingExistingFiles[0];
+      $("addSourcePreview").textContent = first.code;
+      const dups = pendingExistingFiles
+        .filter(pf => state.project?.files?.some(f => f.filename.toLowerCase() === pf.filename.toLowerCase()))
+        .map(pf => pf.filename);
+      if (dups.length) {
+        err = `Note: ${dups.join(", ")} already exists and will be overwritten.`;
+      }
+    }
+    $("addSourceError").textContent = err;
+    $("addSourceSubmit").disabled = pendingExistingFiles.length === 0;
   }
 }
 
@@ -1205,9 +1311,13 @@ function openAddSourceModal(defaultType, preselectedDut) {
   $("addSourceModal").classList.remove("hidden");
   addSourcePortRows.length = 0;
   $("addDesignPortRows").innerHTML = "";
+  pendingExistingFiles = [];
+  if ($("addExistingFileInput")) $("addExistingFileInput").value = "";
 
   if (defaultType === "simulation") {
     $("radioTypeSim").checked = true;
+  } else if (defaultType === "existing") {
+    if ($("radioTypeExisting")) $("radioTypeExisting").checked = true;
   } else {
     $("radioTypeDesign").checked = true;
   }
@@ -1238,7 +1348,7 @@ function openAddSourceModal(defaultType, preselectedDut) {
   refreshAddSourcePreview();
   if (defaultType === "simulation") {
     setTimeout(() => $("addSimEntity").focus(), 50);
-  } else {
+  } else if (defaultType !== "existing") {
     setTimeout(() => $("addDesignEntity").focus(), 50);
   }
 }
@@ -1249,9 +1359,11 @@ function closeAddSourceModal() {
 
 function submitAddSource() {
   if (!state.project) return;
-  const isDesign = $("radioTypeDesign").checked;
+  const mode = $("radioTypeExisting")?.checked
+    ? "existing"
+    : ($("radioTypeSim")?.checked ? "simulation" : "design");
 
-  if (isDesign) {
+  if (mode === "design") {
     const entity = $("addDesignEntity").value.trim();
     const architecture = $("addDesignArch").value.trim() || "Behavioral";
     const filename = `${entity}.vhd`.toLowerCase();
@@ -1294,7 +1406,7 @@ function submitAddSource() {
     switchToFile(filename);
     saveProject(false);
     toast(`Design module "${filename}" added to project`);
-  } else {
+  } else if (mode === "simulation") {
     const dut = $("addSimDutSelect").value;
     const dutObj = state.project.files.find(f => f.entity === dut || f.filename === dut);
     const tbEntity = $("addSimEntity").value.trim() || `tb_${dut}`;
@@ -1334,6 +1446,53 @@ function submitAddSource() {
     switchToFile(filename);
     saveProject(false);
     toast(`Testbench "${filename}" added to project`);
+  } else {
+    if (!pendingExistingFiles.length) return;
+    const autoActivateTb = $("addExistingAutoTb")?.checked ?? true;
+    let lastAddedFn = null;
+    const addedNames = [];
+
+    pendingExistingFiles.forEach(pf => {
+      const existing = state.project.files.find(f => f.filename.toLowerCase() === pf.filename.toLowerCase());
+      if (existing) {
+        existing.code = pf.code;
+        existing.entity = pf.entity;
+        existing.type = pf.type;
+        existing.architecture = pf.architecture;
+        existing.ports = pf.ports;
+        existing.dirty = true;
+        if (fileDocs.has(existing.filename)) {
+          fileDocs.get(existing.filename).setValue(pf.code);
+        }
+        lastAddedFn = existing.filename;
+      } else {
+        state.project.files.push({
+          filename: pf.filename,
+          entity: pf.entity,
+          type: pf.type,
+          architecture: pf.architecture,
+          code: pf.code,
+          ports: pf.ports,
+          dirty: true,
+        });
+        lastAddedFn = pf.filename;
+      }
+      if (pf.type === "design" && !state.project.top_entity) {
+        state.project.top_entity = pf.entity;
+      }
+      if (pf.type === "simulation" && autoActivateTb && !state.project.active_tb) {
+        state.project.active_tb = lastAddedFn;
+      }
+      addedNames.push(pf.filename);
+    });
+
+    closeAddSourceModal();
+    syncSimTargetDropdown();
+    renderProjectNavigator();
+    gateWorkflow();
+    if (lastAddedFn) switchToFile(lastAddedFn);
+    saveProject(false);
+    toast(`Added ${addedNames.length} file(s): ${addedNames.join(", ")}`);
   }
 }
 
@@ -1345,6 +1504,7 @@ function wireAddSourceModal() {
   $("addSourceSubmit")?.addEventListener("click", submitAddSource);
   $("radioTypeDesign")?.addEventListener("change", refreshAddSourcePreview);
   $("radioTypeSim")?.addEventListener("change", refreshAddSourcePreview);
+  $("radioTypeExisting")?.addEventListener("change", refreshAddSourcePreview);
   $("addDesignAddPort")?.addEventListener("click", () => {
     addPortRowToAddSource();
     refreshAddSourcePreview();
@@ -1358,6 +1518,31 @@ function wireAddSourceModal() {
   });
   $("addSimEntity")?.addEventListener("input", refreshAddSourcePreview);
   $("addSimClockPeriod")?.addEventListener("input", refreshAddSourcePreview);
+
+  const exDrop = $("addExistingDropzone");
+  const exInput = $("addExistingFileInput");
+  if (exDrop && exInput) {
+    exDrop.addEventListener("click", () => exInput.click());
+    exInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files.length) {
+        addExistingFilesFromFileList(e.target.files);
+      }
+    });
+    exDrop.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      exDrop.classList.add("dragover");
+    });
+    exDrop.addEventListener("dragleave", () => {
+      exDrop.classList.remove("dragover");
+    });
+    exDrop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      exDrop.classList.remove("dragover");
+      if (e.dataTransfer.files && e.dataTransfer.files.length) {
+        addExistingFilesFromFileList(e.dataTransfer.files);
+      }
+    });
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -2435,6 +2620,10 @@ function wireEdaMenubar() {
     closeAllMenus();
     $("btnBack")?.click();
   });
+  $("mFileImportProject")?.addEventListener("click", () => {
+    closeAllMenus();
+    openImportProjectModal();
+  });
   $("mFileAddSource")?.addEventListener("click", () => {
     closeAllMenus();
     openAddSourceModal();
@@ -2792,39 +2981,51 @@ async function exportRarDownload() {
 
 function handleVHDLFiles(files) {
   if (!files || !files.length || !state.project) return;
-  Array.from(files).forEach(file => {
+  const arr = Array.from(files);
+  let remaining = arr.length;
+  let lastFn = null;
+  arr.forEach(file => {
     const reader = new FileReader();
     reader.onload = (e) => {
-      const content = e.target.result;
-      const fn = file.name.toLowerCase();
-      const isTb = fn.startsWith("tb_") || /\bentity\s+tb_/i.test(content);
-      const m = /\bentity\s+([A-Za-z][A-Za-z0-9_]*)\s+is/i.exec(content);
-      const entity = m ? m[1] : fn.replace(/\.(vhd|vhdl)$/i, "");
-
+      const parsed = parseImportedVhdlFile(file.name, String(e.target.result || ""));
+      const fn = parsed.filename;
       const existing = state.project.files.find(f => f.filename.toLowerCase() === fn);
       if (existing) {
-        existing.code = content;
-        existing.entity = entity;
+        existing.code = parsed.code;
+        existing.entity = parsed.entity;
+        existing.type = parsed.type;
+        existing.architecture = parsed.architecture;
+        existing.ports = parsed.ports;
         existing.dirty = true;
         if (fileDocs.has(existing.filename)) {
-          fileDocs.get(existing.filename).setValue(content);
+          fileDocs.get(existing.filename).setValue(parsed.code);
         }
+        lastFn = existing.filename;
       } else {
         state.project.files.push({
           filename: fn,
-          entity,
-          type: isTb ? "simulation" : "design",
-          architecture: isTb ? "sim" : "Behavioral",
-          code: content,
-          ports: parseEntityPorts(content),
+          entity: parsed.entity,
+          type: parsed.type,
+          architecture: parsed.architecture,
+          code: parsed.code,
+          ports: parsed.ports,
           dirty: true,
         });
+        lastFn = fn;
       }
-      switchToFile(fn);
+      if (parsed.type === "simulation" && !state.project.active_tb) {
+        state.project.active_tb = lastFn;
+      }
+      switchToFile(lastFn);
       renderProjectNavigator();
       syncSimTargetDropdown();
       gateWorkflow();
       toast(`Imported ${file.name}`);
+      remaining--;
+      if (remaining === 0) {
+        saveProject(false);
+        if ($("fileImport")) $("fileImport").value = "";
+      }
     };
     reader.readAsText(file);
   });
@@ -3445,11 +3646,147 @@ async function runAutoUpdate() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Import Project Package (.zip / .rar / .json)
+ * ------------------------------------------------------------------ */
+let selectedImportProjectFile = null;
+
+function openImportProjectModal() {
+  const modal = $("importProjectModal");
+  if (!modal) return;
+  selectedImportProjectFile = null;
+  if ($("importProjFileInput")) $("importProjFileInput").value = "";
+  if ($("importProjNameInput")) $("importProjNameInput").value = "";
+  const selEl = $("importProjSelectedFile");
+  if (selEl) { selEl.textContent = ""; selEl.classList.add("hidden"); }
+  if ($("importProjError")) $("importProjError").textContent = "";
+  const st = $("importProjStatus");
+  if (st) { st.classList.add("hidden"); st.textContent = ""; }
+  if ($("btnImportProjSubmit")) $("btnImportProjSubmit").disabled = true;
+  modal.classList.remove("hidden");
+}
+
+function closeImportProjectModal() {
+  $("importProjectModal")?.classList.add("hidden");
+}
+
+function handleSelectedImportProjectFile(file) {
+  if (!file) return;
+  const low = file.name.toLowerCase();
+  if (!low.endsWith(".zip") && !low.endsWith(".rar") && !low.endsWith(".json")) {
+    if ($("importProjError")) $("importProjError").textContent = "Unsupported file. Please select a .zip, .rar, or .json project package.";
+    return;
+  }
+  selectedImportProjectFile = file;
+  const selEl = $("importProjSelectedFile");
+  if (selEl) {
+    selEl.textContent = `Selected: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+    selEl.classList.remove("hidden");
+  }
+  if ($("importProjError")) $("importProjError").textContent = "";
+  if ($("btnImportProjSubmit")) $("btnImportProjSubmit").disabled = false;
+}
+
+async function submitImportProject() {
+  if (!selectedImportProjectFile) return;
+  const btn = $("btnImportProjSubmit");
+  const errEl = $("importProjError");
+  const stEl = $("importProjStatus");
+  const customName = ($("importProjNameInput")?.value || "").trim();
+
+  if (btn) btn.disabled = true;
+  if (errEl) errEl.textContent = "";
+  if (stEl) {
+    stEl.className = "update-status";
+    stEl.textContent = `Importing "${selectedImportProjectFile.name}"...`;
+    stEl.classList.remove("hidden");
+  }
+
+  try {
+    const fd = new FormData();
+    fd.append("file", selectedImportProjectFile);
+    if (customName) fd.append("project_name", customName);
+
+    const resp = await fetch("/api/projects/import", {
+      method: "POST",
+      body: fd,
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) {
+      throw new Error(d.message || "Failed to import project.");
+    }
+
+    if (stEl) {
+      stEl.className = "update-status success";
+      stEl.textContent = `✓ ${d.message}`;
+    }
+    await loadProjectList();
+    closeImportProjectModal();
+    enterProject(d.project);
+    toast(d.has_board_bench
+      ? `Imported "${d.name}" (with Board Lab circuit restored)`
+      : `Imported project "${d.name}"`);
+  } catch (err) {
+    if (errEl) errEl.textContent = String(err.message || err);
+    if (stEl) stEl.classList.add("hidden");
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Silent Background Online Update Check on Startup
+ * ------------------------------------------------------------------ */
+function silentBackgroundUpdateCheck() {
+  fetch("/api/system/check_update?t=" + Date.now())
+    .then(r => r.json())
+    .then(d => {
+      if (d && d.ok && d.has_update) {
+        if (sessionStorage.getItem("vhdl_dismissed_update") === d.latest_version) return;
+        latestCheckUpdateData = d;
+        showUpdateNotificationBanner(d);
+      }
+    })
+    .catch(() => {
+      /* Silently ignore network/offline errors */
+    });
+}
+
+function showUpdateNotificationBanner(d) {
+  if ($("autoUpdateBanner")) return;
+  const banner = document.createElement("div");
+  banner.id = "autoUpdateBanner";
+  banner.className = "auto-update-banner";
+  banner.innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px;">
+      <span style="font-size:20px;">🚀</span>
+      <div>
+        <div class="auto-update-banner-title">New Version Available: v${esc(d.latest_version)}</div>
+        <div class="auto-update-banner-sub">VHDL Laboratory v${esc(d.latest_version)} is ready for update.</div>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;margin-left:8px;">
+      <button id="btnBannerUpdate" type="button" class="btn primary sm">Update Now</button>
+      <button id="btnBannerDismiss" type="button" class="icon-btn" title="Dismiss">&times;</button>
+    </div>
+  `;
+  document.body.appendChild(banner);
+
+  $("btnBannerUpdate")?.addEventListener("click", () => {
+    banner.remove();
+    openCheckUpdateModal();
+  });
+  $("btnBannerDismiss")?.addEventListener("click", () => {
+    try { sessionStorage.setItem("vhdl_dismissed_update", d.latest_version || ""); } catch (_) {}
+    banner.remove();
+  });
+}
+
+/* ------------------------------------------------------------------ *
  * UI Event Wiring
  * ------------------------------------------------------------------ */
 function wire() {
   // Navigation & Project Manager
   $("btnNewProject")?.addEventListener("click", openWizard);
+  $("btnWelcomeImportProject")?.addEventListener("click", openImportProjectModal);
   $("btnRefreshProjects")?.addEventListener("click", loadProjectList);
   $("wizClose")?.addEventListener("click", closeWizard);
   $("wizCancel")?.addEventListener("click", closeWizard);
@@ -3627,6 +3964,36 @@ function wire() {
   $("rarModal")?.addEventListener("click", (e) => { if (e.target === $("rarModal")) closeRarModal(); });
   $("updateModal")?.addEventListener("click", (e) => { if (e.target === $("updateModal")) closeUpdateModal(); });
   $("checkUpdateModal")?.addEventListener("click", (e) => { if (e.target === $("checkUpdateModal")) closeCheckUpdateModal(); });
+  $("importProjectModal")?.addEventListener("click", (e) => { if (e.target === $("importProjectModal")) closeImportProjectModal(); });
+
+  // Import Project modal wiring
+  $("importProjClose")?.addEventListener("click", closeImportProjectModal);
+  $("importProjCancel")?.addEventListener("click", closeImportProjectModal);
+  $("btnImportProjSubmit")?.addEventListener("click", submitImportProject);
+  const impDrop = $("importProjDropzone");
+  const impInput = $("importProjFileInput");
+  if (impDrop && impInput) {
+    impDrop.addEventListener("click", () => impInput.click());
+    impInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) {
+        handleSelectedImportProjectFile(e.target.files[0]);
+      }
+    });
+    impDrop.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      impDrop.classList.add("dragover");
+    });
+    impDrop.addEventListener("dragleave", () => {
+      impDrop.classList.remove("dragover");
+    });
+    impDrop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      impDrop.classList.remove("dragover");
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleSelectedImportProjectFile(e.dataTransfer.files[0]);
+      }
+    });
+  }
 
   // Update Patch modal wiring
   $("btnWelcomeUpdate")?.addEventListener("click", openUpdateModal);
@@ -3698,6 +4065,8 @@ function wire() {
       closeRenameModal();
       closeRarModal();
       closeUpdateModal();
+      closeCheckUpdateModal();
+      closeImportProjectModal();
       $("tbModal").classList.add("hidden");
       window.WaveViewer?.close();
     }
@@ -3747,6 +4116,9 @@ function wire() {
       chip.classList.add("off");
     }
   } catch (_) { /* backend offline */ }
+
+  // Silent background update check (delayed by 1.8s, non-blocking)
+  setTimeout(silentBackgroundUpdateCheck, 1800);
 })();
 
 /* Expose internals for the Board Lab module (loaded before app.js). */

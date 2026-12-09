@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-test_suite.py -- End-to-end verification for VHDL Laboratory (32 Test Cases)
+test_suite.py -- End-to-end verification for VHDL Laboratory (35 Test Cases)
 =========================================================================
 Copyright (c) 2026 S.M.M.Mahmoodi
 Author & Lead Maintainer: S.M.M.Mahmoodi
@@ -48,6 +48,9 @@ The suite drives the real Flask application through its full HTTP stack
   T30 Online GitHub Auto-Update & Proteus-style Board Lab with Vector Breakdown
   T31 Board Lab shapes, text annotations, momentary button, and board bench persistence
   T32 Board Lab fast incremental simulation, cycle-stepping, and shape delete persistence
+  T33 Online Updater v2.1.0: Source-Code Priority, Mirror Fallback & Silent Startup Check
+  T34 Full Project Import (.zip / .json with Board Lab) & Fixed Export ZIP / run_simulation.bat
+  T35 Add Existing VHDL File & Import Project UI Integration
 
 Exit code 0 = all tests passed, 1 = failure, 2 = environment problem
 (ghdl / flask / vcdvcd missing).
@@ -1570,15 +1573,15 @@ def t30(client):
 
     # 1. Online check update endpoint
     mock_gh_response = {
-        "tag_name": "v2.0.0",
-        "name": "VHDL Laboratory 2.0.0",
+        "tag_name": "v2.1.0",
+        "name": "VHDL Laboratory 2.1.0",
         "body": "Added online updates and Proteus-style board lab with vector support.",
-        "published_at": "2026-11-15T22:00:00Z",
-        "html_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.0.0",
+        "published_at": "2026-12-09T12:00:00Z",
+        "html_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.0",
         "assets": [
             {
-                "name": "vhdl_lab_patch_2.0.0.zip",
-                "browser_download_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.0.0/patch.zip"
+                "name": "vhdl_lab_patch_2.1.0.zip",
+                "browser_download_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/patch.zip"
             }
         ]
     }
@@ -1594,20 +1597,20 @@ def t30(client):
         def __exit__(self, *args):
             pass
 
-    # Test check_update with update available (simulate checking for v2.0.0 from an older v1.0.0 installation)
+    # Test check_update with update available (simulate checking for v2.1.0 from an older v2.0.0 installation)
     import app as app_module
-    with mock.patch.object(app_module, "APP_VERSION", "1.0.0"):
+    with mock.patch.object(app_module, "APP_VERSION", "2.0.0"):
         with mock.patch("urllib.request.urlopen", return_value=MockResp(json.dumps(mock_gh_response).encode("utf-8"))):
             r = client.get("/api/system/check_update")
             assert r.status_code == 200, f"Expected 200, got {r.status_code}"
             d = r.get_json()
             assert d["ok"] is True
             assert d["has_update"] is True
-            assert d["latest_version"] == "2.0.0"
-            assert d["download_url"] == "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.0.0/patch.zip"
+            assert d["latest_version"] == "2.1.0"
+            assert d["download_url"] == "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/patch.zip"
 
-    # Test check_update when already up to date (current APP_VERSION is 2.0.0)
-    mock_gh_current = dict(mock_gh_response, tag_name="v2.0.0")
+    # Test check_update when already up to date (current APP_VERSION is 2.1.0)
+    mock_gh_current = dict(mock_gh_response, tag_name="v2.1.0")
     with mock.patch("urllib.request.urlopen", return_value=MockResp(json.dumps(mock_gh_current).encode("utf-8"))):
         r = client.get("/api/system/check_update")
         assert r.status_code == 200
@@ -1634,7 +1637,7 @@ def t30(client):
     assert "Security error" in r_other_repo.get_json()["message"]
 
     # Valid GitHub release download URL
-    valid_dl_url = "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.0.0/patch.zip"
+    valid_dl_url = "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/patch.zip"
     patch_bio = io.BytesIO()
     with zipfile.ZipFile(patch_bio, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("test_update_file.txt", "auto-updated successfully")
@@ -1817,6 +1820,253 @@ def t32(client):
     assert "stopLiveLoop" in bl_js, "Must cleanly stop live loop"
     assert "clockCycles" in bl_js, "Must track simulation clock cycles"
     assert "startPlayback" in bl_js, "Must calculate and control live playback"
+
+
+@check("T33 Online Updater v2.1.0: Source-Code Priority, Mirror Fallback & Silent Startup Check")
+def t33(client):
+    import io
+    import json
+    import urllib.error
+    import unittest.mock as mock
+    import zipfile
+    import app as app_module
+
+    class MockResp:
+        def __init__(self, data_bytes, status=200):
+            self.data = data_bytes
+            self.status = status
+        def read(self):
+            return self.data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    # 1. check_online_update prefers lightweight GitHub tag source zip over heavy offline-windows.zip when no patch asset exists
+    gh_release_with_offline_only = {
+        "tag_name": "v2.1.0",
+        "name": "VHDL Laboratory 2.1.0",
+        "body": "Minor update release.",
+        "published_at": "2026-12-09T12:00:00Z",
+        "html_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/tag/v2.1.0",
+        "assets": [
+            {
+                "name": "vhdl-laboratory-v2.1.0-offline-windows.zip",
+                "browser_download_url": "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/releases/download/v2.1.0/vhdl-laboratory-v2.1.0-offline-windows.zip"
+            }
+        ],
+        "zipball_url": "https://api.github.com/repos/S-M-M-Mahmoodi/vhdl-laboratory/zipball/v2.1.0",
+    }
+    with mock.patch.object(app_module, "APP_VERSION", "2.0.0"):
+        with mock.patch("urllib.request.urlopen", return_value=MockResp(json.dumps(gh_release_with_offline_only).encode("utf-8"))):
+            r = client.get("/api/system/check_update")
+            assert r.status_code == 200
+            d = r.get_json()
+            assert d["has_update"] is True
+            assert d["download_url"] == "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/archive/refs/tags/v2.1.0.zip"
+            assert d["asset_name"] == "v2.1.0-source.zip"
+
+    # 2. auto_update mirror fallback & zip validation:
+    # Direct GitHub raises DNS error, mirror 1 returns invalid HTML, mirror 2 returns valid zip
+    patch_bio = io.BytesIO()
+    with zipfile.ZipFile(patch_bio, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("t33_mirror_marker.txt", "mirror-ok")
+    patch_bytes = patch_bio.getvalue()
+
+    seen_urls = []
+    def mock_urlopen(req, timeout=60):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
+        if url.startswith("https://github.com/"):
+            raise urllib.error.URLError("[Errno 11001] getaddrinfo failed")
+        if url.startswith("https://gh-proxy.org/"):
+            return MockResp(b"<html>not a zip</html>")
+        return MockResp(patch_bytes)
+
+    src_url = "https://github.com/S-M-M-Mahmoodi/vhdl-laboratory/archive/refs/tags/v2.1.0.zip"
+    with mock.patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        r = client.post("/api/system/auto_update", json={"download_url": src_url, "force": True})
+        assert r.status_code == 200, f"Mirror fallback failed: {r.get_data(as_text=True)}"
+        d = r.get_json()
+        assert d["ok"] is True
+        assert "t33_mirror_marker.txt" in d["updated_files"]
+
+    assert len(seen_urls) == 3
+    assert seen_urls[0] == src_url
+    assert seen_urls[1] == f"https://gh-proxy.org/{src_url}"
+    assert seen_urls[2] == f"https://ghproxy.net/{src_url}"
+
+    marker = PROJECT_DIR / "t33_mirror_marker.txt"
+    if marker.is_file():
+        marker.unlink()
+
+    # 3. Verify silent startup update check & banner exist in app.js
+    app_js = client.get("/assets/js/app.js").get_data(as_text=True)
+    assert "silentBackgroundUpdateCheck" in app_js, "Must include silentBackgroundUpdateCheck on startup"
+    assert "showUpdateNotificationBanner" in app_js, "Must render non-intrusive update banner"
+
+
+@check("T34 Full Project Import (.zip / .json with Board Lab) & Fixed Export ZIP / run_simulation.bat")
+def t34(client):
+    import io
+    import json
+    import shutil
+    import zipfile
+
+    p_name = "t34_pipo_import_test"
+    dff_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity dff_sub is port(d, clk : in std_logic; q : out std_logic); end dff_sub;\n"
+        "architecture rtl of dff_sub is begin process(clk) begin if rising_edge(clk) then q <= d; end if; end process; end rtl;\n"
+    )
+    top_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity pipo_top is port(p, clk : in std_logic; q : out std_logic); end pipo_top;\n"
+        "architecture struct of pipo_top is component dff_sub port(d, clk : in std_logic; q : out std_logic); end component;\n"
+        "begin u1: dff_sub port map(d => p, clk => clk, q => q); end struct;\n"
+    )
+    # Deliberately name the file tb_custom_name.vhd while the entity inside is tb_pipo_real
+    tb_code = (
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity tb_pipo_real is end entity tb_pipo_real;\n"
+        "architecture sim of tb_pipo_real is signal p, clk, q : std_logic := '0';\n"
+        "begin dut: entity work.pipo_top port map(p=>p, clk=>clk, q=>q); end architecture sim;\n"
+    )
+    bench = {
+        "comps": [{"type": "led", "x": 120, "y": 80, "terms": [{"key": "a", "name": "q"}]}],
+        "fpgaPos": {"x": 40, "y": 40},
+        "pinNames": {"q": "q"},
+    }
+    proj_payload = {
+        "project": {
+            "name": p_name,
+            "entity": "pipo_top",
+            "top_entity": "pipo_top",
+            "active_tb": "tb_custom_name.vhd",
+            "files": [
+                {"filename": "pipo_top.vhd", "entity": "pipo_top", "type": "design", "code": top_code},
+                {"filename": "dff_sub.vhd", "entity": "dff_sub", "type": "design", "code": dff_code},
+                {"filename": "tb_custom_name.vhd", "entity": "tb_pipo_real", "type": "simulation", "code": tb_code},
+            ],
+            "board_bench": bench,
+        }
+    }
+
+    try:
+        # 1. Save & Export ZIP
+        r_save = client.post("/api/projects/save", json=proj_payload)
+        assert r_save.status_code == 200 and r_save.get_json()["ok"] is True
+
+        r_exp = client.post("/api/projects/export_zip", json={"name": p_name})
+        assert r_exp.status_code == 200
+        zip_bytes = r_exp.data
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = zf.namelist()
+            assert "project.json" in names, f"export_zip must write project.json, got {names}"
+            assert f"{p_name}.json" not in names, "export_zip must use project.json rather than <name>.json"
+            bat = zf.read("run_simulation.bat").decode("utf-8")
+            assert "tb_pipo_real" in bat, "run_simulation.bat must elaborate actual VHDL entity tb_pipo_real"
+            assert "tb_custom_name" in bat, "run_simulation.bat must analyze tb_custom_name.vhd"
+            assert "ghdl-mcode-6.0.0-ucrt64" in bat, "run_simulation.bat must support bundled portable GHDL fallback"
+            # Verify sub-component dff_sub.vhd is analyzed before top pipo_top.vhd
+            assert bat.index("dff_sub.vhd") < bat.index("pipo_top.vhd"), "Sub-components must be analyzed before top entity"
+
+        # 2. Delete project, then import exported ZIP and verify full restoration including board_bench
+        client.post("/api/projects/delete", json={"name": p_name})
+        r_imp = client.post(
+            "/api/projects/import",
+            data={"file": (io.BytesIO(zip_bytes), f"{p_name}.zip")},
+            content_type="multipart/form-data",
+        )
+        assert r_imp.status_code == 200, f"Import ZIP failed: {r_imp.get_data(as_text=True)}"
+        d_imp = r_imp.get_json()
+        assert d_imp["ok"] is True
+        assert d_imp["name"] == p_name
+        assert d_imp["has_board_bench"] is True
+        assert d_imp["project"]["board_bench"]["comps"][0]["type"] == "led"
+
+        # 3. Importing same ZIP again must avoid collision via _2 suffix
+        r_imp2 = client.post(
+            "/api/projects/import",
+            data={"file": (io.BytesIO(zip_bytes), f"{p_name}.zip")},
+            content_type="multipart/form-data",
+        )
+        assert r_imp2.status_code == 200
+        d_imp2 = r_imp2.get_json()
+        assert d_imp2["renamed"] is True and d_imp2["name"] == f"{p_name}_2"
+
+        # 4. Import raw .zip containing only .vhd files (no project.json)
+        raw_vhd_zip = io.BytesIO()
+        with zipfile.ZipFile(raw_vhd_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("sub_only/dff_sub.vhd", dff_code)
+            zf.writestr("sub_only/tb_pipo_real.vhd", tb_code)
+        r_imp_raw = client.post(
+            "/api/projects/import",
+            data={"file": (io.BytesIO(raw_vhd_zip.getvalue()), "t34_raw_only.zip")},
+            content_type="multipart/form-data",
+        )
+        assert r_imp_raw.status_code == 200
+        d_raw = r_imp_raw.get_json()
+        assert d_raw["name"] == "t34_raw_only"
+        assert d_raw["file_count"] == 2
+
+        # 5. Import standalone .json project file
+        r_imp_json = client.post(
+            "/api/projects/import",
+            data={"file": (io.BytesIO(json.dumps(proj_payload["project"]).encode("utf-8")), "t34_from_json.json"),
+                  "project_name": "t34_from_json"},
+            content_type="multipart/form-data",
+        )
+        assert r_imp_json.status_code == 200
+        assert r_imp_json.get_json()["name"] == "t34_from_json"
+
+        # 6. Verify legacy folder project (<folder>/<folder>.json without project.json) appears in list and loads
+        legacy_name = "t34_legacy_folder"
+        legacy_dir = PROJECTS_DIR / legacy_name
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "dff_sub.vhd").write_text(dff_code, encoding="utf-8")
+        legacy_meta = dict(proj_payload["project"], name=legacy_name, folder=legacy_name)
+        (legacy_dir / f"{legacy_name}.json").write_text(json.dumps(legacy_meta), encoding="utf-8")
+
+        r_list = client.get("/api/projects/list")
+        assert r_list.status_code == 200
+        listed_names = [p["name"] for p in r_list.get_json()["projects"]]
+        assert legacy_name in listed_names, f"Folder project with {legacy_name}.json must be listed"
+
+        r_load_legacy = client.post("/api/projects/load", json={"name": legacy_name})
+        assert r_load_legacy.status_code == 200 and r_load_legacy.get_json()["ok"] is True
+    finally:
+        for nm in (p_name, f"{p_name}_2", "t34_raw_only", "t34_from_json", "t34_legacy_folder"):
+            client.post("/api/projects/delete", json={"name": nm})
+            shutil.rmtree(PROJECTS_DIR / nm, ignore_errors=True)
+
+
+@check("T35 Add Existing VHDL File & Import Project UI Integration")
+def t35(client):
+    html = client.get("/").get_data(as_text=True)
+    for elem_id in (
+        "btnWelcomeImportProject",
+        "mFileImportProject",
+        "importProjectModal",
+        "importProjDropzone",
+        "importProjFileInput",
+        "radioTypeExisting",
+        "addExistingForm",
+        "addExistingDropzone",
+        "addExistingFileInput",
+    ):
+        assert elem_id in html, f"Expected UI element id '{elem_id}' in index.html"
+
+    app_js = client.get("/assets/js/app.js").get_data(as_text=True)
+    for sym in (
+        "openImportProjectModal",
+        "submitImportProject",
+        "pendingExistingFiles",
+        "parseImportedVhdlFile",
+        "/api/projects/import",
+    ):
+        assert sym in app_js, f"Expected JS symbol '{sym}' in app.js"
 
 
 # ---------------------------------------------------------------------------

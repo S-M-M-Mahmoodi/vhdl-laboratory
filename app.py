@@ -48,8 +48,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
@@ -72,7 +74,7 @@ PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 BACKUP_UPDATES_DIR = BASE_DIR / "_backup_updates"
 SIM_LOCK = threading.Lock()
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 SERVER_BOOT_ID = str(uuid.uuid4())[:8]
 SERVER_BOOT_TIME = datetime.now(timezone.utc).isoformat()
 GLOBAL_SERVER = None
@@ -860,16 +862,26 @@ def check_online_update():
         local_ver_tuple = _parse_version(local_version)
         has_update = remote_ver_tuple > local_ver_tuple
 
-        # Look for a .zip asset (prefer lightweight patch asset, then any distribution zip)
+        # Look for update package:
+        # Priority 1: Dedicated lightweight patch zip asset (< 500 KB)
+        # Priority 2: GitHub official Source Code zip (~ 400 KB) - ultra-fast & lightweight!
+        # Priority 3: Any other release .zip asset, then zipball_url
         download_url = None
         asset_name = None
+
         zip_assets = [a for a in data.get("assets", []) if str(a.get("name", "")).lower().endswith(".zip")]
         patch_assets = [a for a in zip_assets if "patch" in str(a.get("name", "")).lower()]
-        target_asset = patch_assets[0] if patch_assets else (zip_assets[0] if zip_assets else None)
 
-        if target_asset:
-            download_url = target_asset.get("browser_download_url")
-            asset_name = target_asset.get("name")
+        if patch_assets:
+            download_url = patch_assets[0].get("browser_download_url")
+            asset_name = patch_assets[0].get("name")
+        elif remote_tag:
+            download_url = f"https://github.com/{repo}/archive/refs/tags/{remote_tag}.zip"
+            asset_name = f"{remote_tag}-source.zip"
+        elif zip_assets:
+            download_url = zip_assets[0].get("browser_download_url")
+            asset_name = zip_assets[0].get("name")
+
         if not download_url:
             download_url = data.get("zipball_url")
             asset_name = f"{remote_tag}.zip"
@@ -973,19 +985,39 @@ def auto_update():
     if not is_safe:
         return jsonify(ok=False, message=f"Security error: {err_msg}"), 400
 
-    req = urllib.request.Request(
-        download_url,
-        headers={
-            "User-Agent": "VHDL-Laboratory-Updater",
-            "Accept": "application/octet-stream, application/zip, */*",
-        }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            content = resp.read()
-            file_bytes = io.BytesIO(content)
-    except Exception as exc:
-        return jsonify(ok=False, message=f"Failed to download update package: {exc}"), 502
+    # Download candidates: direct first, then fast mirror proxies for regions with DNS restrictions
+    download_urls = [download_url]
+    orig_host = (urllib.parse.urlparse(download_url).hostname or "").lower()
+    if orig_host == "github.com" or orig_host.endswith(".github.com"):
+        download_urls.append(f"https://gh-proxy.org/{download_url}")
+        download_urls.append(f"https://ghproxy.net/{download_url}")
+
+    file_bytes = None
+    last_err = None
+    for candidate_url in download_urls:
+        try:
+            req = urllib.request.Request(
+                candidate_url,
+                headers={
+                    "User-Agent": "VHDL-Laboratory-Updater",
+                    "Accept": "application/octet-stream, application/zip, */*",
+                }
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                content = resp.read()
+            cand_bytes = io.BytesIO(content)
+            if not zipfile.is_zipfile(cand_bytes):
+                last_err = ValueError("Downloaded payload is not a valid zip archive")
+                continue
+            cand_bytes.seek(0)
+            file_bytes = cand_bytes
+            break
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    if not file_bytes:
+        return jsonify(ok=False, message=f"Failed to download update package: {last_err}"), 502
 
     current_server_port = str(request.environ.get("SERVER_PORT") or os.environ.get("PORT", "5000"))
     success, res_payload, status = _apply_patch_bytes(file_bytes, current_server_port)
@@ -1165,16 +1197,33 @@ def _project_dir(folder_or_name: str) -> Path | None:
     return p
 
 
+def _find_folder_meta_json(pdir: Path) -> Path | None:
+    """Find project metadata JSON inside a project folder (project.json, <folder>.json, or sole *.json)."""
+    if not pdir.is_dir():
+        return None
+    primary = pdir / "project.json"
+    if primary.is_file():
+        return primary
+    named = pdir / f"{pdir.name}.json"
+    if named.is_file():
+        return named
+    jsons = sorted(pdir.glob("*.json"))
+    if len(jsons) == 1 and jsons[0].is_file():
+        return jsons[0]
+    return None
+
+
 def _project_path(name_or_folder: str) -> Path | None:
     if not name_or_folder or not str(name_or_folder).strip():
         return None
     safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(name_or_folder).strip())
     if not safe:
         return None
-    # 1. Folder project: projects/<safe>/project.json
+    # 1. Folder project: projects/<safe>/project.json (or <safe>.json / sole *.json)
     pdir = PROJECTS_DIR / safe
-    if pdir.is_dir() and (pdir / "project.json").is_file():
-        return pdir / "project.json"
+    meta = _find_folder_meta_json(pdir)
+    if meta is not None:
+        return meta
     # 2. Legacy standalone json: projects/<safe>.json
     pfile = PROJECTS_DIR / f"{safe}.json"
     if pfile.is_file():
@@ -1571,36 +1620,42 @@ def projects_list():
     # 1. Scan directory-based projects
     if PROJECTS_DIR.exists():
         for pdir in sorted(PROJECTS_DIR.iterdir()):
-            if pdir.is_dir() and (pdir / "project.json").is_file():
-                try:
-                    data = json.loads((pdir / "project.json").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                name = data.get("name") or pdir.name
-                seen.add(name.lower())
-                seen.add(pdir.name.lower())
-                files = data.get("files") or []
-                vhd_count = len(list(pdir.glob("*.vhd")))
-                items.append({
-                    "name": name,
-                    "folder": pdir.name,
-                    "folder_path": str(pdir),
-                    "entity": data.get("entity"),
-                    "top_entity": data.get("top_entity") or data.get("entity"),
-                    "active_tb": data.get("active_tb"),
-                    "architecture": data.get("architecture"),
-                    "standard": data.get("standard", "08"),
-                    "author": data.get("author", ""),
-                    "created": data.get("created"),
-                    "ports": data.get("ports") or [],
-                    "files": files,
-                    "file_count": max(len(files), vhd_count),
-                    "dependencies": data.get("dependencies") or [],
-                    "has_tb": bool(data.get("tb_code") or any(f.get("type") == "simulation" for f in files) or any(v.name.lower().startswith("tb_") for v in pdir.glob("*.vhd"))),
-                    "design_ok": bool(data.get("design_ok")),
-                    "tb_ok": bool(data.get("tb_ok")),
-                    "updated": data.get("updated") or data.get("created"),
-                })
+            if not pdir.is_dir():
+                continue
+            meta_path = _find_folder_meta_json(pdir)
+            if meta_path is None:
+                continue
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            name = data.get("name") or pdir.name
+            seen.add(name.lower())
+            seen.add(pdir.name.lower())
+            files = data.get("files") or []
+            vhd_count = len(list(pdir.glob("*.vhd")))
+            items.append({
+                "name": name,
+                "folder": pdir.name,
+                "folder_path": str(pdir),
+                "entity": data.get("entity"),
+                "top_entity": data.get("top_entity") or data.get("entity"),
+                "active_tb": data.get("active_tb"),
+                "architecture": data.get("architecture"),
+                "standard": data.get("standard", "08"),
+                "author": data.get("author", ""),
+                "created": data.get("created"),
+                "ports": data.get("ports") or [],
+                "files": files,
+                "file_count": max(len(files), vhd_count),
+                "dependencies": data.get("dependencies") or [],
+                "has_tb": bool(data.get("tb_code") or any(f.get("type") == "simulation" for f in files) or any(v.name.lower().startswith("tb_") for v in pdir.glob("*.vhd"))),
+                "design_ok": bool(data.get("design_ok")),
+                "tb_ok": bool(data.get("tb_ok")),
+                "updated": data.get("updated") or data.get("created"),
+            })
 
     # 2. Scan legacy standalone .json files
     if PROJECTS_DIR.exists():
@@ -1719,7 +1774,7 @@ def projects_load():
         return jsonify(ok=False, message=f"Project file unreadable: {exc}"), 500
 
     # If it's a directory project, refresh files from the actual on-disk .vhd files
-    pdir = path.parent if path.name == "project.json" else None
+    pdir = path.parent if path.parent.resolve() != PROJECTS_DIR.resolve() else None
     if pdir and pdir.is_dir():
         project["folder"] = pdir.name
         existing_filenames = set()
@@ -1766,7 +1821,7 @@ def projects_delete():
         return jsonify(ok=False, message=f"Project {target!r} not found."), 404
 
     # Delete directory if folder project
-    if path.name == "project.json":
+    if path.parent.resolve() != PROJECTS_DIR.resolve():
         pdir = path.parent
         shutil.rmtree(pdir, ignore_errors=True)
         (PROJECTS_DIR / f"{pdir.name}.json").unlink(missing_ok=True)
@@ -1780,6 +1835,76 @@ def projects_delete():
         legacy.unlink(missing_ok=True)
 
     return jsonify(ok=True, deleted=target)
+
+
+def _build_run_simulation_bat(proj_name: str, files: list, entity: str, std: str, project: dict) -> str:
+    """Build a portable Windows batch script to analyze, elaborate, and simulate a project."""
+    top_ent = str(project.get("top_entity") or entity or "").strip().lower()
+    design_files = [f for f in files if f.get("type") == "design"]
+    if design_files:
+        # Analyze sub-components before the top-level structural file
+        non_top = [
+            f.get("filename") for f in design_files
+            if f.get("filename")
+            and str(f.get("entity") or "").strip().lower() != top_ent
+            and Path(f.get("filename")).stem.lower() != top_ent
+        ]
+        top_fns = [f.get("filename") for f in design_files if f.get("filename") and f.get("filename") not in non_top]
+        design_list = non_top + top_fns
+    else:
+        design_list = [f"{entity}.vhd"]
+
+    sim_files = [f for f in files if f.get("type") == "simulation" and f.get("filename")]
+    pref_tb = str(project.get("active_tb") or "").strip()
+    active_tb_obj = next((f for f in sim_files if f.get("filename") == pref_tb or f.get("entity") == pref_tb), None)
+    if active_tb_obj is None and sim_files:
+        active_tb_obj = sim_files[0]
+
+    if active_tb_obj:
+        active_tb_fn = active_tb_obj.get("filename") or f"tb_{entity}.vhd"
+        tb_code = str(active_tb_obj.get("code") or "")
+        m_tb = ENTITY_RE.search(tb_code)
+        active_tb_ent = m_tb.group(1) if m_tb else (active_tb_obj.get("entity") or Path(active_tb_fn).stem)
+    elif project.get("tb_code"):
+        active_tb_fn = f"tb_{entity}.vhd"
+        tb_code = str(project.get("tb_code") or "")
+        m_tb = ENTITY_RE.search(tb_code)
+        active_tb_ent = m_tb.group(1) if m_tb else Path(active_tb_fn).stem
+    else:
+        active_tb_fn = ""
+        active_tb_ent = ""
+
+    lines = [
+        "@echo off",
+        "setlocal",
+        'cd /d "%~dp0"',
+        'set "GHDL_EXE="',
+        "where ghdl >nul 2>nul",
+        'if %ERRORLEVEL% EQU 0 set "GHDL_EXE=ghdl"',
+        r'if not defined GHDL_EXE if exist "%~dp0..\..\ghdl-mcode-6.0.0-ucrt64\bin\ghdl.exe" set "GHDL_EXE=%~dp0..\..\ghdl-mcode-6.0.0-ucrt64\bin\ghdl.exe"',
+        r'if not defined GHDL_EXE if exist "%~dp0..\ghdl-mcode-6.0.0-ucrt64\bin\ghdl.exe" set "GHDL_EXE=%~dp0..\ghdl-mcode-6.0.0-ucrt64\bin\ghdl.exe"',
+        r'if not defined GHDL_EXE if exist "%~dp0ghdl-mcode-6.0.0-ucrt64\bin\ghdl.exe" set "GHDL_EXE=%~dp0ghdl-mcode-6.0.0-ucrt64\bin\ghdl.exe"',
+        "if not defined GHDL_EXE (",
+        "    echo [ERROR] GHDL was not found in system PATH or bundled ghdl-mcode-6.0.0-ucrt64.",
+        "    pause",
+        "    exit /b 1",
+        ")",
+        f"echo Compiling {proj_name} with GHDL (standard {std})...",
+        f'"%GHDL_EXE%" -a --std={std} ' + " ".join(design_list),
+        "if errorlevel 1 ( echo [ERROR] Design analysis failed. & pause & exit /b 1 )",
+    ]
+    if active_tb_fn and active_tb_ent:
+        lines.extend([
+            f'"%GHDL_EXE%" -a --std={std} {active_tb_fn}',
+            "if errorlevel 1 ( echo [ERROR] Testbench analysis failed. & pause & exit /b 1 )",
+            f'"%GHDL_EXE%" -e --std={std} {active_tb_ent}',
+            "if errorlevel 1 ( echo [ERROR] Elaboration failed. & pause & exit /b 1 )",
+            f'"%GHDL_EXE%" -r --std={std} {active_tb_ent} --vcd=wave.vcd --stop-time=1us',
+            "if errorlevel 1 ( echo [ERROR] Simulation failed. & pause & exit /b 1 )",
+            "echo Simulation complete: wave.vcd generated.",
+        ])
+    lines.append("pause")
+    return "\r\n".join(lines) + "\r\n"
 
 
 @app.post("/api/projects/export_zip")
@@ -1803,8 +1928,8 @@ def projects_export_zip():
         return jsonify(ok=False, message="Project not found or invalid."), 400
 
     entity = project.get("entity") or project.get("name") or "design"
-    arch = project.get("architecture") or "Behavioral"
     files = project.get("files") or []
+    proj_name = project.get("name", entity)
 
     mem = io.BytesIO()
     with zipfile.ZipFile(mem, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1819,32 +1944,17 @@ def projects_export_zip():
             if tb_code.strip():
                 zf.writestr(f"tb_{entity}.vhd", tb_code)
 
-        zf.writestr(f"{project.get('name', entity)}.json", json.dumps(project, indent=2, ensure_ascii=False))
+        zf.writestr("project.json", json.dumps(project, indent=2, ensure_ascii=False))
 
         # Add compilation script
         std = _get_std(project)
-        design_list = [f.get("filename") for f in files if f.get("type") == "design"] or [f"{entity}.vhd"]
-        tb_list = [f.get("filename") for f in files if f.get("type") == "simulation"] or ([f"tb_{entity}.vhd"] if project.get("tb_code") else [])
-        active_tb_fn = tb_list[0] if tb_list else ""
-        active_tb_ent = Path(active_tb_fn).stem if active_tb_fn else f"tb_{entity}"
-
-        compile_bat = (
-            "@echo off\r\n"
-            f"echo Compiling {project.get('name', entity)} with GHDL (standard {std})...\r\n"
-            f"ghdl -a --std={std} " + " ".join(design_list) + "\r\n"
-            + (f"ghdl -a --std={std} {active_tb_fn}\r\n"
-               f"ghdl -e --std={std} {active_tb_ent}\r\n"
-               f"ghdl -r --std={std} {active_tb_ent} --vcd=wave.vcd --stop-time=1us\r\n"
-               "echo Simulation complete: wave.vcd generated.\r\n"
-               if active_tb_fn else "")
-            + "pause\r\n"
-        )
+        compile_bat = _build_run_simulation_bat(proj_name, files, entity, std, project)
         zf.writestr("run_simulation.bat", compile_bat)
 
         readme_txt = (
             f"VHDL Laboratory - VHDL Project\n"
             f"==============================\n"
-            f"Project      : {project.get('name', entity)}\n"
+            f"Project      : {proj_name}\n"
             f"Folder       : {project.get('folder', entity)}\n"
             f"Author       : {project.get('author') or '(Unspecified)'}\n"
             f"Language     : VHDL-{std.upper()}\n"
@@ -1859,7 +1969,7 @@ def projects_export_zip():
         mem,
         mimetype="application/zip",
         as_attachment=True,
-        download_name=f"{project.get('name', entity)}.zip",
+        download_name=f"{proj_name}.zip",
     )
 
 
@@ -1874,6 +1984,226 @@ def _find_rar_exe() -> str | None:
         if c and Path(c).is_file():
             return str(c)
     return None
+
+
+def _find_unrar_exe() -> str | None:
+    candidates = [
+        r"C:\Program Files\WinRAR\UnRAR.exe",
+        r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+        shutil.which("unrar") or "",
+        shutil.which("UnRAR") or "",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(c)
+    return _find_rar_exe()
+
+
+@app.post("/api/projects/import")
+def projects_import():
+    """Import an exported project (.zip, .rar, or .json), restoring sources & Board Lab bench."""
+    if "file" not in request.files:
+        return jsonify(ok=False, message="No project file uploaded."), 400
+    uploaded = request.files["file"]
+    raw_filename = (uploaded.filename or "").strip()
+    if not raw_filename:
+        return jsonify(ok=False, message="Uploaded filename is empty."), 400
+
+    ext = Path(raw_filename).suffix.lower()
+    if ext not in (".zip", ".rar", ".json"):
+        return jsonify(ok=False, message="Unsupported file type. Please upload a .zip, .rar, or .json project file."), 400
+
+    raw_bytes = uploaded.read()
+    if not raw_bytes:
+        return jsonify(ok=False, message="Uploaded file is empty."), 400
+
+    override_name = (request.form.get("project_name") or "").strip()
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        extract_dir = (Path(tmp_dir) / "extracted").resolve()
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        raw_project = None
+
+        if ext == ".json":
+            try:
+                raw_project = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                return jsonify(ok=False, message=f"Invalid JSON project file: {exc}"), 400
+            if not isinstance(raw_project, dict):
+                return jsonify(ok=False, message="Project JSON must contain a project object."), 400
+        elif ext == ".zip":
+            buf = io.BytesIO(raw_bytes)
+            if not zipfile.is_zipfile(buf):
+                return jsonify(ok=False, message="Uploaded file is not a valid ZIP archive."), 400
+            buf.seek(0)
+            with zipfile.ZipFile(buf, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    norm_name = info.filename.replace("\\", "/")
+                    if norm_name.startswith("__MACOSX/") or norm_name.endswith(".DS_Store"):
+                        continue
+                    dest = (extract_dir / norm_name).resolve()
+                    try:
+                        dest.relative_to(extract_dir)
+                    except ValueError:
+                        return jsonify(ok=False, message=f"Security violation: Illegal path '{norm_name}' in archive."), 400
+                    if dest.suffix.lower() in (".vhd", ".vhdl", ".json"):
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info) as src, open(dest, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+        else:  # .rar
+            unrar_exe = _find_unrar_exe()
+            if not unrar_exe:
+                return jsonify(
+                    ok=False,
+                    message="WinRAR/UnRAR is required to import .rar archives. You can export/import .zip packages without external tools.",
+                ), 400
+            rar_path = Path(tmp_dir) / "upload.rar"
+            rar_path.write_bytes(raw_bytes)
+            proc = subprocess.run(
+                [unrar_exe, "x", "-o+", "-y", str(rar_path), str(extract_dir) + os.sep],
+                capture_output=True, text=True, timeout=20,
+            )
+            if proc.returncode != 0:
+                return jsonify(ok=False, message=f"Failed to extract RAR archive: {proc.stderr or proc.stdout}"), 400
+            for item in extract_dir.rglob("*"):
+                try:
+                    item.resolve().relative_to(extract_dir)
+                except ValueError:
+                    return jsonify(ok=False, message="Security violation: Illegal path in RAR archive."), 400
+
+        extracted_vhds: list[Path] = []
+        if ext in (".zip", ".rar"):
+            for p in sorted(extract_dir.rglob("*")):
+                if p.is_file() and "__MACOSX" not in p.parts and p.suffix.lower() in (".vhd", ".vhdl"):
+                    extracted_vhds.append(p)
+            json_files = [p for p in sorted(extract_dir.rglob("*.json")) if "__MACOSX" not in p.parts]
+            meta_file = next((p for p in json_files if p.name.lower() == "project.json"), None)
+            if meta_file is None and json_files:
+                # Prefer JSON in shallowest directory
+                json_files.sort(key=lambda p: len(p.parts))
+                meta_file = json_files[0]
+            if meta_file is not None:
+                try:
+                    parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        raw_project = parsed
+                except Exception as exc:
+                    return jsonify(ok=False, message=f"Corrupt project metadata JSON in archive: {exc}"), 400
+
+        if raw_project is None and not extracted_vhds:
+            return jsonify(ok=False, message="No VHDL source files (.vhd/.vhdl) or project metadata found in archive."), 400
+
+        # Build / merge project structure
+        if raw_project is None:
+            raw_project = {}
+
+        vhd_by_lower: dict[str, tuple[str, str]] = {}
+        for vp in extracted_vhds:
+            if not VHDL_FILE_RE.match(vp.name):
+                continue
+            try:
+                content = vp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            vhd_by_lower[vp.name.lower()] = (vp.name, content)
+
+        merged_files = []
+        seen_names = set()
+        for f in raw_project.get("files") or []:
+            if not isinstance(f, dict):
+                continue
+            fn = str(f.get("filename") or "").strip()
+            if not fn or not VHDL_FILE_RE.match(fn):
+                continue
+            seen_names.add(fn.lower())
+            code = vhd_by_lower[fn.lower()][1] if fn.lower() in vhd_by_lower else str(f.get("code") or "")
+            merged_files.append({
+                "filename": fn,
+                "entity": f.get("entity") or Path(fn).stem,
+                "type": f.get("type") or ("simulation" if fn.lower().startswith("tb_") else "design"),
+                "architecture": f.get("architecture") or ("sim" if fn.lower().startswith("tb_") else "Behavioral"),
+                "code": code,
+                "ports": f.get("ports") or [],
+            })
+
+        # Add any on-disk .vhd files from archive that weren't in metadata JSON
+        for low_fn, (orig_fn, code) in vhd_by_lower.items():
+            if low_fn in seen_names:
+                continue
+            seen_names.add(low_fn)
+            m_ent = ENTITY_RE.search(code)
+            ent = m_ent.group(1) if m_ent else Path(orig_fn).stem
+            is_tb = low_fn.startswith("tb_") or ent.lower().startswith("tb_") or "testbench" in low_fn
+            ports = [] if is_tb else _parse_entity_ports_vhdl(code, ent)
+            merged_files.append({
+                "filename": orig_fn,
+                "entity": ent,
+                "type": "simulation" if is_tb else "design",
+                "architecture": "sim" if is_tb else "Behavioral",
+                "code": code,
+                "ports": ports,
+            })
+
+        if merged_files:
+            raw_project["files"] = merged_files
+            design_files = [f for f in merged_files if f["type"] == "design"]
+            sim_files = [f for f in merged_files if f["type"] == "simulation"]
+            if not raw_project.get("entity"):
+                first_d = design_files[0] if design_files else merged_files[0]
+                raw_project["entity"] = first_d["entity"]
+                raw_project["top_entity"] = first_d["entity"]
+                raw_project["ports"] = first_d.get("ports") or []
+            if not raw_project.get("top_entity"):
+                raw_project["top_entity"] = raw_project.get("entity")
+            if not raw_project.get("active_tb") and sim_files:
+                raw_project["active_tb"] = sim_files[0]["filename"]
+
+        # Derive sanitized, collision-free project name & folder
+        raw_base = override_name or str(raw_project.get("name") or Path(raw_filename).stem or raw_project.get("entity")).strip()
+        sanitized_base = re.sub(r"[^A-Za-z0-9_]", "_", raw_base).strip("_")
+        if not sanitized_base or not sanitized_base[0].isalpha():
+            sanitized_base = f"proj_{sanitized_base or 'imported'}"
+
+        candidate = sanitized_base
+        renamed = False
+        idx = 2
+        while (PROJECTS_DIR / candidate).exists() or (PROJECTS_DIR / f"{candidate}.json").exists():
+            candidate = f"{sanitized_base}_{idx}"
+            renamed = True
+            idx += 1
+
+        raw_project["name"] = candidate
+        raw_project["folder"] = candidate
+
+        project, error = _sanitize_project(raw_project)
+        if error:
+            return jsonify(ok=False, message=error), 400
+
+        pdir = _project_dir(project["folder"])
+        if not pdir:
+            return jsonify(ok=False, message="Invalid project folder name."), 400
+
+        with SIM_LOCK:
+            pdir.mkdir(parents=True, exist_ok=True)
+            for f in project.get("files", []):
+                fname = f.get("filename")
+                if fname and VHDL_FILE_RE.match(fname):
+                    (pdir / fname).write_text(str(f.get("code") or ""), encoding="utf-8")
+            (pdir / "project.json").write_text(json.dumps(project, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        has_bench = bool(project.get("board_bench") and isinstance(project["board_bench"], dict) and project["board_bench"].get("comps"))
+        return jsonify(
+            ok=True,
+            project=project,
+            name=project["name"],
+            folder=pdir.name,
+            renamed=renamed,
+            file_count=len(project.get("files", [])),
+            has_board_bench=has_bench,
+            message=f"Imported project '{project['name']}' ({len(project.get('files', []))} files).",
+        )
 
 
 @app.post("/api/projects/export_rar")
@@ -1924,22 +2254,7 @@ def projects_export_rar():
         (staging / "project.json").write_text(json.dumps(project, indent=2, ensure_ascii=False), encoding="utf-8")
 
         # 3. Write run_simulation.bat
-        design_list = [f.get("filename") for f in files if f.get("type") == "design"] or [f"{entity}.vhd"]
-        tb_list = [f.get("filename") for f in files if f.get("type") == "simulation"] or ([f"tb_{entity}.vhd"] if project.get("tb_code") else [])
-        active_tb_fn = tb_list[0] if tb_list else ""
-        active_tb_ent = Path(active_tb_fn).stem if active_tb_fn else f"tb_{entity}"
-
-        compile_bat = (
-            "@echo off\r\n"
-            f"echo Compiling {proj_name} with GHDL (standard {std})...\r\n"
-            f"ghdl -a --std={std} " + " ".join(design_list) + "\r\n"
-            + (f"ghdl -a --std={std} {active_tb_fn}\r\n"
-               f"ghdl -e --std={std} {active_tb_ent}\r\n"
-               f"ghdl -r --std={std} {active_tb_ent} --vcd=wave.vcd --stop-time=1us\r\n"
-               "echo Simulation complete: wave.vcd generated.\r\n"
-               if active_tb_fn else "")
-            + "pause\r\n"
-        )
+        compile_bat = _build_run_simulation_bat(proj_name, files, entity, std, project)
         (staging / "run_simulation.bat").write_text(compile_bat, encoding="utf-8")
 
         # 4. Write README.txt
